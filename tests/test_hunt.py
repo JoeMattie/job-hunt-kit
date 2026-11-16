@@ -77,17 +77,61 @@ class HuntTests(unittest.TestCase):
         with self.assertRaises(ValueError): h.add_source(self.root,a)
     def test_neutral_voice_mode_allows_reviewed(self):
         folder=self.job(); a=h.read(folder/'application.json')
-        for name in ['resume.md','cover-letter.md']: (folder/name).write_text('filled')
+        for name in ['resume.yml','cover-letter.md']: (folder/name).write_text('filled')
         p=h.read(self.w/'profile.json'); p['sources']=[dict(id='interview-2026-01-01',kind='interview',locator='sources/interview-2026-01-01.md',captured_at='x',notes='')]
         p['entries'][0]['claim_ids']=['candidate-statements-01']
         p['claims']=[dict(id='candidate-statements-01',entry_id='candidate-statements',text='Holds a driver licence',status='confirmed',source_refs=[dict(source_id='interview-2026-01-01',locator='A1')])]
         h.write(self.w/'profile.json',p)
         a.update(status='reviewed',requirements=[dict(id='r1',text='licence',priority='required',source_locator='l',claim_ids=['candidate-statements-01'],gap='')],
-                 evidence=[dict(artifact='resume.md',locator='skills',claim_ids=['candidate-statements-01'])],profile_snapshot_sha256=h.sha(self.w/'profile.json'))
+                 evidence=[dict(artifact='resume.yml',locator='skills',claim_ids=['candidate-statements-01'])],profile_snapshot_sha256=h.sha(self.w/'profile.json'))
         a['review'].update(facts_checked=True,voice_checked=True); h.write(folder/'application.json',a)
         self.assertTrue(any('approved voice missing' in e for e in h.validate(self.root)))
         a['voice_mode']='neutral'; h.write(folder/'application.json',a); self.assertEqual(h.validate(self.root),[])
         self.assertIn('neutral voice',h.status(self.root))
+        (folder/'resume.yml').rename(folder/'resume.md'); self.assertEqual(h.validate(self.root),[],'packets drafted as resume.md stay valid')
+        (folder/'resume.md').unlink(); self.assertTrue(any('resume.yml missing' in e for e in h.validate(self.root)))
+    def test_resume_lint_rejects_dates_yamlresume_would_misprint(self):
+        ok='work:\n  - startDate: "2019"\n    endDate:\n  - startDate: May 2016  # month known\n    endDate: "2015 summer"\n  - date: null\n'
+        self.assertEqual(h.lint_resume(ok),[])
+        for bad in ['startDate: Summer 2015','endDate: 2015-summer','date: 2019','releaseDate: 2016-05','startDate: 2018-03-15']:
+            self.assertTrue(h.lint_resume('work:\n  - '+bad+'\n'),bad)
+        self.assertEqual(len(h.lint_resume('work:\n  - startDate: "{{start}}"\n')),1)
+    def build_env(self,stub_body):
+        import os; from unittest import mock
+        bin=self.root/'bin'; bin.mkdir(exist_ok=True); stub=bin/'yamlresume'; stub.write_text('#!/bin/sh\n'+stub_body); stub.chmod(0o755)
+        return mock.patch.dict(os.environ,{'PATH':f'{bin}:/usr/bin:/bin'})
+    def args(self,**kw): return argparse.Namespace(**{**dict(job='example-coordinator',paper='a4',pdf='auto',lang=None,fetch=False),**kw})
+    def test_build_resume_with_stub_renderer(self):
+        from unittest import mock
+        folder=self.job()
+        stub='[ "$TZ" = UTC ] || exit 3\ngrep -c "engine:" resume.yml > resume.docx\necho "$@" > resume.html\necho "resume.yml:1:1: warning: startDate is invalid."\necho md > resume.md\necho src > resume.typ\n'
+        with self.build_env(stub), mock.patch.object(h,'find_soffice',lambda: None), mock.patch.object(h,'typst_python',lambda fetch: None):
+            with self.assertRaises(ValueError) as ctx: h.build_resume(self.root,self.args())
+            self.assertIn('placeholders',str(ctx.exception))
+            (folder/'resume.yml').write_text('content:\n  basics:\n    name: Synthetic\n  education: []\n')
+            text=h.build_resume(self.root,self.args())
+            self.assertEqual((folder/'resume.docx').read_text().strip(),'1','docx layout only'); self.assertIn('No PDF',text); self.assertIn('warning',text)
+            self.assertTrue((folder/'resume-plain.md').is_file()); self.assertFalse((folder/'resume.typ').exists()); self.assertEqual(list(folder.glob('.build-*')),[])
+            for engine in ['typst','latex','docx']:
+                with self.assertRaises(ValueError): h.build_resume(self.root,self.args(pdf=engine))
+            (folder/'resume.yml').write_text('content:\n  basics:\n    name: Synthetic\nlayouts:\n  - engine: markdown\n'); h.build_resume(self.root,self.args())
+            self.assertEqual((folder/'resume.docx').read_text().strip(),'1','custom layouts used as written')
+            with self.assertRaises(ValueError): h.build_resume(self.root,self.args(lang='fr'))
+            (folder/'resume.fr.yml').write_text('content:\n  basics:\n    name: Synthetic\nlocale:\n  language: fr\n'); h.build_resume(self.root,self.args(lang='fr'))
+            self.assertTrue((folder/'resume.fr.docx').is_file())
+        with mock.patch.dict(__import__('os').environ,{'PATH':'/usr/bin:/bin'}):
+            with self.assertRaises(ValueError) as ctx: h.build_resume(self.root,self.args())
+            self.assertIn('--fetch',str(ctx.exception))
+        with self.assertRaises(ValueError): h.build_resume(self.root,self.args(job='../x'))
+    def test_build_resume_compiles_typst_supplied_by_uv(self):
+        from unittest import mock
+        folder=self.job(); (folder/'resume.yml').write_text('content:\n  basics:\n    name: Synthetic\n  education: []\n')
+        stub='grep -c "engine:" resume.yml > resume.docx\necho "$@" > resume.html\n'
+        fake=['/bin/sh','-c','echo pdf > resume.pdf','sh']  # stands in for `uv run ... python`; receives -c CODE
+        with self.build_env(stub), mock.patch.object(h,'typst_python',lambda fetch: fake):
+            text=h.build_resume(self.root,self.args())
+        self.assertIn('Typst',text); self.assertEqual((folder/'resume.docx').read_text().strip(),'2','docx and typst layouts')
+        self.assertIn('--no-pdf',(folder/'resume.html').read_text()); self.assertTrue((folder/'resume.pdf').is_file())
     def test_readiness_requires_career_entry_and_cv_reviewed(self):
         p=h.read(self.w/'profile.json'); p['candidate']['name']='Synthetic'
         p['sources']=[dict(id='interview-2026-01-01',kind='interview',locator='sources/interview-2026-01-01.md',captured_at='x',notes='')]

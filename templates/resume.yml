@@ -1,0 +1,26 @@
+# Targeted resume source, rendered by `uv run -q scripts/hunt.py build-resume JOB-ID` (YAMLResume).
+# Rules for filling this in: .agents/skills/create-targeted-resume/SKILL.md and docs/data-model.md.
+# Delete every section the candidate has nothing confirmed for; never leave a placeholder.
+---
+content:
+  basics:
+    name: "{{candidate_name}}"
+    email: "{{email}}"
+    phone: "{{phone}}"
+    summary: |
+      {{supported_role_relevant_summary}}
+  location:
+    city: "{{city}}"
+    region: "{{region}}"
+  work:
+    - name: "{{organization}}"
+      position: "{{exact_title}}"
+      startDate: "{{start}}"
+      endDate: "{{end_or_blank_for_present}}"
+      summary: |
+        - {{evidence_backed_bullet}}
+  education: []
+  interests:
+    - name: "{{skill_group}}"
+      keywords:
+        - "{{verified_relevant_skill}}"

@@ -4,11 +4,13 @@ import argparse
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ACTIVE_STATUSES = {'draft', 'reviewed', 'ready'}
 ALL_STATUSES = ACTIVE_STATUSES | {'submitted', 'interviewing', 'closed'}
@@ -16,6 +18,15 @@ ENTRY_KINDS = ['work', 'internship', 'project', 'volunteering', 'education', 'ce
 CAREER_KINDS = {'work', 'internship', 'project', 'volunteering', 'education', 'certification', 'award', 'publication'}
 SOURCE_KINDS = ['document', 'interview', 'email', 'message', 'portfolio']
 VOICE_MODES = {'learned', 'neutral'}
+RESUME_SOURCES = ['resume.yml', 'resume.md']  # resume.yml is rendered by YAMLResume; resume.md is the source in packets drafted before it
+YAMLRESUME_VERSION = '0.18.0'  # the releases build-resume was verified against; --fetch downloads exactly these
+TYPST_VERSION = '0.15.2'  # PyPI package `typst`: the Typst compiler with its fonts built in
+# Locales YAMLResume can print section titles and dates in, with the word for the Skills heading (skills are listed under `interests`, see docs/data-model.md).
+SKILLS_TITLE = {'en': 'Skills', 'zh-hans': '技能', 'zh-hant-hk': '技能', 'zh-hant-tw': '技能', 'es': 'Habilidades', 'fr': 'Compétences', 'it': 'Competenze', 'no': 'Ferdigheter', 'nl': 'Vaardigheden', 'ja': 'スキル', 'de': 'Kenntnisse', 'id': 'Keahlian', 'pt-br': 'Habilidades'}
+RESUME_SECTION_ORDER = ['basics', 'work', 'projects', 'volunteer', 'education', 'certificates', 'awards', 'publications', 'skills', 'interests', 'languages', 'references']
+DATE_LINE = re.compile(r'^\s*(?:-\s+)?(startDate|endDate|date|releaseDate)\s*:\s*(.*?)\s*$')
+MONTH = '(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)'
+DATE_FORMS = re.compile(rf'\d{{4}}|{MONTH} \d{{4}}|\d{{4}} (?:spring|summer|fall|autumn|winter)')
 
 ROOT = Path(__file__).resolve().parents[1]
 def read(p): return json.loads(p.read_text(encoding='utf-8'))
@@ -104,8 +115,111 @@ def new_job(root, a):
     app.update(id=ident, company=a.company, role=a.role, url=a.url, captured_at=now(), profile_snapshot_sha256=sha(w/'profile.json'))
     write(folder/'application.json', app)
     (folder/'job.md').write_text(f'# {a.company} — {a.role}\n\nURL: {a.url or "not supplied"}\nCaptured: {app["captured_at"]}\n\n{text}\n', encoding='utf-8')
-    for name in ['resume.md','cover-letter.md','review.md']: shutil.copyfile(root/'templates'/name, folder/name)
+    for name in ['resume.yml','cover-letter.md','review.md']: shutil.copyfile(root/'templates'/name, folder/name)
     return folder
+
+def resume_source(folder):
+    return next((folder/name for name in RESUME_SOURCES if (folder/name).is_file()), None)
+
+def lint_resume(text):
+    """Catch what YAMLResume would render wrongly without saying so. Its dates go through JavaScript's Date parser, which
+    turns 'Summer 2015' into January 2015; only forms verified to print as written are allowed."""
+    problems = ['unfilled {{placeholders}} remain'] if '{{' in text else []
+    for n, line in enumerate(text.splitlines(), 1):
+        m = DATE_LINE.match(line)
+        if not m: continue
+        raw = re.sub(r'\s+#.*$', '', m[2]).strip()
+        if raw in ('', 'null', '~') or '{{' in raw: continue
+        value = raw[1:-1] if len(raw) > 1 and raw[0] in '"\'' and raw[-1]==raw[0] else raw
+        if not DATE_FORMS.fullmatch(value):
+            problems.append(f'line {n}: {m[1]} {value!r} would be misprinted by at least one engine; use "2019", May 2019, or "2019 summer" for a season')
+        elif value==raw and re.fullmatch(r'\d{4}', value):
+            problems.append(f'line {n}: quote the year ({m[1]}: "{value}") so it stays text')
+    return problems
+
+def layouts_block(paper, engines, lang=None):
+    """One layout per engine, sharing section titles and order so the DOCX and the PDF read the same."""
+    out = ['', 'layouts:']; lang = lang or 'en'
+    # A translation keeps YAMLResume's own localized titles; only English gets the plainer Summary and Experience.
+    aliases = (['        basics: Summary', '        work: Experience'] if lang=='en' else []) + [f'        interests: {SKILLS_TITLE[lang]}']
+    for engine in engines:
+        out += [f'  - engine: {engine}', f'    template: {"calm" if engine=="docx" else "jake"}', '    page:', f'      paperSize: {paper}',
+                '    sections:', '      aliases:', *aliases,
+                f'      order: [{", ".join(RESUME_SECTION_ORDER)}]', '    advanced:', '      showIcons: false']
+    return '\n'.join(out)+'\n'
+
+def yamlresume_command(fetch):
+    exe = shutil.which('yamlresume')
+    if exe: return [exe]
+    if fetch:
+        if not shutil.which('npx'): raise ValueError('YAMLResume needs Node.js 22 or later, which is not installed. Produce the DOCX/PDF from resume.yml with your own document tools instead')
+        return ['npx', '--yes', f'yamlresume@{YAMLRESUME_VERSION}']
+    raise ValueError(f'YAMLResume is not installed. With the candidate\'s consent, rerun with --fetch (downloads yamlresume {YAMLRESUME_VERSION} from npm; needs Node.js 22 or later) or install it (npm install -g yamlresume@{YAMLRESUME_VERSION}, or brew install yamlresume). Otherwise produce the DOCX/PDF from resume.yml with your own document tools')
+
+def find_soffice():
+    return shutil.which('soffice') or next((x for x in ['/Applications/LibreOffice.app/Contents/MacOS/soffice'] if Path(x).is_file()), None)
+
+def typst_python(fetch):
+    """uv command prefix that runs Python with the pinned Typst compiler, or None. Without --fetch only uv's cache is used, so nothing is downloaded unasked."""
+    if not shutil.which('uv'): return None
+    for extra in ([['--offline']] + ([[]] if fetch else [])):
+        command = ['uv', 'run', '-q', '--no-project', *extra, '--with', f'typst=={TYPST_VERSION}', 'python']
+        if subprocess.run(command+['-c', 'import typst'], capture_output=True, timeout=300).returncode==0: return command
+    return None
+
+def pick_pdf_engine(wanted, fetch):
+    """Returns (engine, typst uv command or None). Typst is preferred: the kit can supply it by itself. LaTeX needs xelatex or tectonic already installed."""
+    typst_cli = shutil.which('typst'); latex = shutil.which('xelatex') or shutil.which('tectonic')
+    if wanted in ('auto', 'typst'):
+        if typst_cli: return 'typst', None
+        via_uv = typst_python(fetch)
+        if via_uv: return 'typst', via_uv
+        if wanted=='typst': raise ValueError(f'Typst is not available. With the candidate\'s consent, rerun with --fetch (downloads the typst {TYPST_VERSION} package from PyPI), or install it (brew install typst)')
+    if wanted in ('auto', 'latex'):
+        if latex: return 'latex', None
+        if wanted=='latex': raise ValueError('No LaTeX engine found. The kit cannot download one; with the candidate\'s consent install Tectonic (brew install tectonic) or a TeX distribution with xelatex, or use --pdf typst')
+    if wanted=='docx' and not find_soffice(): raise ValueError('LibreOffice is not installed, so the DOCX cannot be converted; use --pdf typst')
+    return ('docx' if find_soffice() else None), None
+
+def build_resume(root, a):
+    """Render a packet's resume.yml (or its translation resume.LANG.yml) with YAMLResume into the files the candidate uploads. Built files are derived and are replaced on every build; the YAML is the source."""
+    w = workspace(root); valid_id(a.job); folder = w/'applications'/a.job
+    stem = f'resume.{a.lang}' if a.lang else 'resume'; source = folder/f'{stem}.yml'
+    if not folder.is_dir(): raise ValueError(f'No application named {a.job}; run status to list them')
+    if not source.is_file(): raise ValueError(f'{a.job} has no {source.name}'+('; it was drafted as resume.md, so use export or your own document tools' if not a.lang and (folder/'resume.md').is_file() else ''))
+    text = source.read_text(encoding='utf-8'); problems = lint_resume(text)
+    if problems: raise ValueError(f'{source.name} is not ready to build:\n  '+'\n  '.join(problems))
+    custom = bool(re.search(r'^layouts\s*:', text, re.M))
+    command = yamlresume_command(a.fetch); notes = []
+    engine, typst_uv = (None, None) if custom else pick_pdf_engine(a.pdf, a.fetch)
+    flags = ['--no-pdf'] if typst_uv else []  # YAMLResume compiles the PDF itself when the engine is on PATH; the uv-supplied Typst is ours to run
+    with tempfile.TemporaryDirectory(dir=folder, prefix='.build-') as tmp:  # inside the packet, so drafts never leave workspace/
+        tmp = Path(tmp); out = tmp  # no -o: with an output directory YAMLResume 0.18.0 looks for Tectonic's PDF in the wrong place and reports failure
+        (tmp/'resume.yml').write_text(text if custom else text.rstrip('\n')+'\n'+layouts_block(a.paper, ['docx']+([engine] if engine in ('typst', 'latex') else []), a.lang), encoding='utf-8')
+        # --timeout: the default 30 seconds is too short for Tectonic's first run, which downloads the TeX files it needs.
+        # TZ=UTC: YAMLResume parses dates as UTC and prints local time, so west of Greenwich a month could slip back one.
+        run = subprocess.run(command+['build', *flags, '--timeout', '600', 'resume.yml'], cwd=tmp, env={**os.environ, 'TZ': 'UTC', 'NO_COLOR': '1'}, capture_output=True, text=True, timeout=900)
+        log = [x.rstrip() for x in re.sub(r'\x1b\[[0-9;]*m', '', run.stdout+run.stderr).splitlines() if x.strip() and not re.match(r'\s*[╭│╰]', x)]
+        if run.returncode: raise ValueError(f'YAMLResume could not build {source.name}:\n'+'\n'.join(log[-25:]))
+        if typst_uv:
+            done = subprocess.run(typst_uv+['-c', 'import typst; typst.compile("resume.typ", output="resume.pdf")'], cwd=out, capture_output=True, text=True, timeout=300)
+            if done.returncode: raise ValueError('Typst could not compile the resume:\n'+done.stderr.strip())
+        elif engine=='docx':
+            done = subprocess.run([find_soffice(), '--headless', '--convert-to', 'pdf', '--outdir', str(out), str(out/'resume.docx')], capture_output=True, text=True, timeout=300)
+            if done.returncode or not (out/'resume.pdf').is_file(): notes.append('LibreOffice could not convert the DOCX to PDF')
+        if not custom:
+            notes.append({'typst': 'PDF typeset by Typst.', 'latex': 'PDF typeset by LaTeX.', 'docx': 'PDF converted from the DOCX by LibreOffice.',
+                          None: 'No PDF: rerun with --fetch for Typst (with the candidate\'s consent), or convert resume.docx with your own document tools.'}[engine])
+        built = []
+        for f in sorted(out.iterdir()):
+            if f.suffix not in ('.docx', '.pdf', '.html', '.md'): continue  # leave .typ/.tex sources and compiler logs behind
+            dest = folder/((stem+'-plain.md') if f.suffix=='.md' else stem+f.suffix)  # never land on a hand-written resume.md
+            shutil.copyfile(f, dest); built.append(dest)
+    if not built: raise ValueError('YAMLResume produced no files:\n'+'\n'.join(log))
+    warnings = [x for i, x in enumerate(log) if any(re.match(r'\S+\.yml:\d+:\d+: warning:', y) for y in log[max(0, i-2):i+1])]  # schema warnings with their two context lines; TeX chatter is dropped
+    lines = ['Built:'] + [f'  {x}' for x in built] + notes
+    if warnings: lines += ['YAMLResume warnings (a season date is reported as invalid and printed as written; fix anything else):'] + ['  '+x for x in warnings]
+    return '\n'.join(lines + ['Open each built file and check every page before setting layout_checked.'])
 
 def fmt_detail(key, value):
     if isinstance(value, list) and value and all(isinstance(x, dict) for x in value):
@@ -197,11 +311,13 @@ def validate(root):
             check(bool(q['claim_ids']) or bool(q['gap']), prefix+'requirement lacks evidence or gap')
             for cid in q['claim_ids']: check(cid in claims and claims[cid]['status']=='confirmed', prefix+f'unsupported requirement claim {cid}')
         for e in a['evidence']:
-            check(e['artifact'] in {'resume.md','cover-letter.md'}, prefix+'unknown artifact')
+            check(e['artifact'] in {*RESUME_SOURCES,'cover-letter.md'}, prefix+'unknown artifact')
             check(bool(e['locator']) and bool(e['claim_ids']), prefix+'incomplete assertion evidence')
             for cid in e['claim_ids']: check(cid in claims and claims[cid]['status']=='confirmed', prefix+f'unsupported draft claim {cid}')
         if a['status']!='draft':
-            for name in ['resume.md','cover-letter.md']: check('{{' not in (path.parent/name).read_text(encoding='utf-8'), prefix+f'unfilled template in {name}')
+            resume = resume_source(path.parent); check(bool(resume), prefix+'resume.yml missing')
+            for doc in [resume, path.parent/'cover-letter.md']:
+                if doc: check('{{' not in doc.read_text(encoding='utf-8'), prefix+f'unfilled template in {doc.name}')
             check(bool(a['requirements']) and bool(a['evidence']), prefix+'missing requirement/evidence map')
             check(a['review']['facts_checked'] and a['review']['voice_checked'], prefix+'review incomplete')
             check(voice['status']=='approved' or mode=='neutral', prefix+'approved voice missing (or set voice_mode to neutral with the candidate\'s explicit permission)')
@@ -287,6 +403,10 @@ def main():
     so.add_argument('--id', required=True); so.add_argument('--kind', choices=SOURCE_KINDS, default='document'); so.add_argument('--notes')
     ai = sub.add_parser('add-interview', help='start or reopen a dated interview transcript registered as a source'); ai.add_argument('--id', help='default interview-YYYY-MM-DD')
     j = sub.add_parser('new-job', help='scaffold an application folder'); j.add_argument('company'); j.add_argument('role'); j.add_argument('--url'); j.add_argument('--description', help='text file with the posting')
+    br = sub.add_parser('build-resume', help='render a packet\'s resume.yml to DOCX (and PDF) with YAMLResume'); br.add_argument('job', help='application folder name, e.g. acme-coordinator')
+    br.add_argument('--paper', choices=['letter','a4'], default='letter'); br.add_argument('--pdf', choices=['auto','typst','latex','docx'], default='auto', help='what makes the PDF; auto tries Typst, then LaTeX, then LibreOffice from the DOCX')
+    br.add_argument('--lang', choices=sorted(SKILLS_TITLE), help='build the translation resume.LANG.yml instead of resume.yml')
+    br.add_argument('--fetch', action='store_true', help=f'allow downloading yamlresume {YAMLRESUME_VERSION} (npm) and typst {TYPST_VERSION} (PyPI) when missing; ask the candidate first')
     e = sub.add_parser('export', help='convert a workspace Markdown file with Pandoc'); e.add_argument('file'); e.add_argument('--format', choices=['docx','pdf'], required=True)
     args = p.parse_args()
     try:
@@ -304,12 +424,13 @@ def main():
         elif args.command=='status': result = status(ROOT)
         elif args.command=='refresh-snapshot': result = refresh_snapshot(ROOT, args)
         elif args.command=='backup': result = backup(ROOT, args)
+        elif args.command=='build-resume': result = build_resume(ROOT, args)
         else: result = export_file(ROOT, args)
         print(result); return 0
     except FileExistsError as exc:
         print(f'Cannot complete: {exc.args[0] if exc.args else exc}', file=sys.stderr); return 1
     except FileNotFoundError as exc:
         print(f'Cannot complete: missing file {exc.filename}', file=sys.stderr); return 1
-    except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         print(f'Cannot complete: {exc}', file=sys.stderr); return 1
 if __name__=='__main__': raise SystemExit(main())

@@ -49,4 +49,4 @@ After the first job, all of that is already built. Each new posting takes one co
 
 ## Under the hood
 
-`AGENTS.md` tells the agent how to work here and routes requests to the skills in `.agents/skills/`. `docs/workflows.md` explains the layout and the commands the agent runs. `docs/data-model.md` describes the JSON files.
+`AGENTS.md` tells the agent how to work here and routes requests to the skills in `.agents/skills/`. `docs/workflows.md` explains the layout and the commands the agent runs. `docs/data-model.md` describes the JSON files. Resumes are written as YAML and formatted into Word and PDF files by [YAMLResume](https://github.com/yamlresume/yamlresume), an open-source tool that runs on your computer; the agent asks before downloading it.

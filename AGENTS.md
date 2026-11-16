@@ -8,6 +8,7 @@ Read this file at the start of every task. Use the candidate identity in `worksp
 - Career inventory / full CV → `.agents/skills/assemble-master-cv/SKILL.md`.
 - "Add a project", something not on the resume, a gig or favor or volunteer effort → `.agents/skills/capture-project/SKILL.md`.
 - A job posting, "apply for this", or job-specific resume → `.agents/skills/create-targeted-resume/SKILL.md`. It pulls in every missing prerequisite itself.
+- "Translate my resume", or a resume in another language → step 7 of `.agents/skills/create-targeted-resume/SKILL.md`. You do the translating; never YAMLResume's `ai` commands.
 - Cover letter → `.agents/skills/write-cover-letter/SKILL.md`.
 - Final check → `.agents/skills/review-application/SKILL.md`.
 - "Where do things stand" → run `uv run -q scripts/hunt.py status` and explain it. "Back up my job search" → run `uv run -q scripts/hunt.py backup` and report where the zip landed, noting if that folder is cloud-synced. "Restore my job search" → with no `workspace/` present, unzip the candidate's backup so `workspace/` sits at the top of this folder, then run `status`; never overwrite an existing workspace without an explicit instruction.
